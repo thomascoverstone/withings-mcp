@@ -5,8 +5,10 @@
  *   GET  /                    liveness text
  *   HEAD /callback            200, so the callback URL check in the Withings dashboard passes
  *   GET  /callback            OAuth redirect target: exchanges the code, stores tokens in KV
- *   GET  /auth/<login key>    starts the Withings login (redirects to the consent page); the
- *                             login key is derived from ACCESS_KEY, see loginKey() in withings.ts
+ *   GET  /auth/<login key>    starts the Withings login (redirects to the consent page, or, when
+ *                             WITHINGS_REDIRECT_URI is another address, shows a page to paste it);
+ *                             the login key is derived from ACCESS_KEY, see loginKey() in withings.ts
+ *   POST /auth/<login key>    finishes a login from the address pasted on that page
  *   POST /mcp/<ACCESS_KEY>    MCP endpoint (stateless streamable HTTP): the custom connector URL
  *   GET  /mcp/<ACCESS_KEY>    405: no event stream, so idle clients have nothing to keep open
  */
@@ -421,38 +423,109 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
-function page(status: number, title: string, detail: string): Response {
+/** A short result page. `again` is a link back to the login page, shown on failures of a pasted login. */
+function page(status: number, title: string, detail: string, again?: string): Response {
+  const link = again ? `<p><a href="${escapeHtml(again)}">Start the login again</a></p>` : "";
   const body = `<!doctype html><meta charset="utf-8"><title>${escapeHtml(title)}</title>
 <body style="font-family:system-ui,sans-serif;margin:4rem auto;max-width:34rem;text-align:center">
-<h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></body>`;
+<h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p>${link}</body>`;
   return new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+/** The callback URL the login sends to Withings: WITHINGS_REDIRECT_URI, or this worker's /callback. */
+function redirectUri(env: Env, url: URL): string {
+  return env.WITHINGS_REDIRECT_URI?.trim() || `${url.origin}/callback`;
 }
 
 async function startLogin(url: URL, env: Env): Promise<Response> {
   const state = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
   await rememberState(env, state);
-  const client = new WithingsClient(env);
-  return Response.redirect(client.authorizeUrl(state, `${url.origin}/callback`), 302);
+  const redirect = redirectUri(env, url);
+  const signIn = new WithingsClient(env).authorizeUrl(state, redirect);
+  // Withings sends the browser back to this worker's /callback, which finishes the login.
+  if (redirect === `${url.origin}/callback`) return Response.redirect(signIn, 302);
+  // Withings sends the browser to another address, so the login is finished by pasting it here.
+  return pastePage(signIn);
+}
+
+/**
+ * The login page used when WITHINGS_REDIRECT_URI is another address, such as the Withings API
+ * address. After "Allow", Withings shows that address with the login code in it; pasting it posts
+ * it back to this URL (finishPastedLogin). Withings accepts a code for about 30 seconds.
+ */
+function pastePage(signIn: string): Response {
+  const body = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Log in to Withings</title>
+<body style="font-family:system-ui,sans-serif;margin:3rem auto;max-width:34rem;padding:0 1rem;line-height:1.5">
+<h1>Log in to Withings</h1>
+<ol>
+<li><a href="${escapeHtml(signIn)}" target="_blank" rel="noopener noreferrer">Open the Withings sign-in</a>, sign in and press <b>Allow</b>.</li>
+<li>Withings then shows a short page of error text. That is expected: your login is in that page's address.
+Copy the address (Ctrl+L, then Ctrl+C).</li>
+<li>Come back to this tab and paste it (Ctrl+V). It finishes by itself. Paste within 30 seconds of pressing
+Allow: after that Withings no longer accepts it.</li>
+</ol>
+<form method="post">
+<input name="address" required autocomplete="off" placeholder="Paste the address here"
+ style="width:100%;box-sizing:border-box;font-size:1rem;padding:.5rem">
+<p><button style="font-size:1rem;padding:.5rem 1rem">Finish login</button></p>
+</form>
+<script>
+const form = document.forms[0];
+document.addEventListener("paste", (e) => {
+  const text = e.clipboardData && e.clipboardData.getData("text");
+  if (!text) return;
+  e.preventDefault();
+  form.address.value = text.trim();
+  form.requestSubmit ? form.requestSubmit() : form.submit();
+});
+</script>
+</body>`;
+  return new Response(body, {
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+/** POST /auth/<login key>: finishes a login from the pasted address Withings sent the browser to. */
+async function finishPastedLogin(request: Request, url: URL, env: Env): Promise<Response> {
+  const form = await request.formData().catch(() => null);
+  const pasted = String(form?.get("address") ?? "").trim();
+  const query = pasted.slice(pasted.indexOf("?") + 1).split("#")[0];
+  return finishLogin(new URLSearchParams(query), redirectUri(env, url), env, url.pathname);
 }
 
 async function handleCallback(url: URL, env: Env): Promise<Response> {
-  const error = url.searchParams.get("error");
-  if (error) return page(400, "Withings login failed", `${error} ${url.searchParams.get("error_description") ?? ""}`.trim());
-  const code = url.searchParams.get("code");
-  const state = url.searchParams.get("state");
-  if (!code || !state) return page(400, "Missing code or state", "Start the login from the /auth link instead.");
+  return finishLogin(url.searchParams, `${url.origin}/callback`, env);
+}
+
+/** Checks the state, trades the code for tokens and stores them. `again` is set for a pasted login. */
+async function finishLogin(params: URLSearchParams, redirect: string, env: Env, again?: string): Promise<Response> {
+  const error = params.get("error");
+  if (error) return page(400, "Withings login failed", `${error} ${params.get("error_description") ?? ""}`.trim(), again);
+  const code = params.get("code");
+  const state = params.get("state");
+  if (!code || !state) {
+    const hint = again
+      ? "That address has no login in it. Copy the whole address of the page Withings showed after you pressed Allow."
+      : "Start the login from the /auth link instead.";
+    return page(400, "Missing code or state", hint, again);
+  }
   if (!(await consumeState(env, state))) {
-    return page(400, "Login link expired", "Login links are valid for 10 minutes. Open the /auth link again.");
+    return page(400, "Login link expired", "Login links are valid for 10 minutes. Open the /auth link again.", again);
   }
   try {
-    const tokens = await new WithingsClient(env).exchangeCode(code, `${url.origin}/callback`);
+    const tokens = await new WithingsClient(env).exchangeCode(code, redirect);
     return page(
       200,
       "Withings connected",
       `Logged in as Withings user ${tokens.userid} (scope: ${tokens.scope}). You can close this tab and ask Claude about your Withings data.`,
     );
   } catch (e) {
-    return page(502, "Withings login failed", e instanceof Error ? e.message : String(e));
+    const msg = e instanceof Error ? e.message : String(e);
+    const detail = again
+      ? `${msg.replace(/\.?$/, ".")} Withings accepts the address for only about 30 seconds after you press Allow.`
+      : msg;
+    return page(502, "Withings login failed", detail, again);
   }
 }
 
@@ -479,7 +552,9 @@ export default {
     const [, route, secret, ...rest] = path.split("/");
     if (secret && rest.length === 0) {
       if (route === "mcp" && sameSecret(secret, key)) return handleMcp(request, env);
-      if (route === "auth" && sameSecret(secret, await loginKey(key))) return startLogin(url, env);
+      if (route === "auth" && sameSecret(secret, await loginKey(key))) {
+        return request.method === "POST" ? finishPastedLogin(request, url, env) : startLogin(url, env);
+      }
     }
     return new Response("Not found", { status: 404 });
   },

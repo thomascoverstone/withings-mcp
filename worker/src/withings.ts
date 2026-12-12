@@ -15,6 +15,12 @@ export interface Env {
   ACCESS_KEY: string;
   /** Public https URL of this worker for login links (default: the URL the request came in on). */
   PUBLIC_URL?: string;
+  /**
+   * Callback URL of the Withings app that the login sends the browser back to. Default: this
+   * worker's /callback. Set it (as a secret) to another callback URL the app lists, such as
+   * https://wbsapi.withings.net/v2/oauth2, and the login page asks for that address to be pasted.
+   */
+  WITHINGS_REDIRECT_URI?: string;
 }
 
 export const AUTHORIZE_URL = "https://account.withings.com/oauth2_user/authorize2";
