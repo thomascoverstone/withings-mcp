@@ -202,6 +202,13 @@ try it with the [MCP Inspector](https://github.com/modelcontextprotocol/inspecto
   Withings app doesn't match exactly. For the worker it is the `callback_url`
   in `deploy-output.json`; for the local server it is `WITHINGS_REDIRECT_URI`
   in `.env`.
+- **`redirect_uri_mismatch` after you press Allow on the worker's login**: your
+  Withings app doesn't list the worker's `callback_url`. Either add it to the
+  app's callback URLs, or leave the app as it is and have the worker use the
+  address it already lists: in `worker/`, run
+  `npx wrangler secret put WITHINGS_REDIRECT_URI` and enter
+  `https://wbsapi.withings.net/v2/oauth2`. The login page then asks you to
+  paste the address Withings shows after you press Allow.
 - **`invalid code` during the local login**: the 30-second code expired. Run
   `python withings_auth.py` again and copy the address sooner.
 - **"No Withings login saved yet"**: open the login link (ask Claude to run
